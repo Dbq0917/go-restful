@@ -46,25 +46,25 @@ func (c CurlyRouter) SelectRoute(
 
 	requestTokens := tokenizePath(httpRequest.URL.Path)
 
-	detectedService := c.detectWebService(requestTokens, webServices)
-	if detectedService == nil {
+	candidateServices := c.selectWebServices(requestTokens, webServices)
+	if len(candidateServices) == 0 {
 		if trace {
 			traceLogger.Printf("no WebService was found to match URL path:%s\n", httpRequest.URL.Path)
 		}
 		return nil, nil, NewError(http.StatusNotFound, "404: Page Not Found")
 	}
-	candidateRoutes := c.selectRoutes(detectedService, requestTokens)
+	candidateRoutes := c.selectRoutesForWebServices(candidateServices, requestTokens)
 	if len(candidateRoutes) == 0 {
 		if trace {
-			traceLogger.Printf("no Route in WebService with path %s was found to match URL path:%s\n", detectedService.rootPath, httpRequest.URL.Path)
+			traceLogger.Printf("no Route in %d matching WebServices was found to match URL path:%s\n", len(candidateServices), httpRequest.URL.Path)
 		}
-		return detectedService, nil, NewError(http.StatusNotFound, "404: Page Not Found")
+		return c.detectWebService(requestTokens, webServices), nil, NewError(http.StatusNotFound, "404: Page Not Found")
 	}
-	selectedRoute, err := c.detectRoute(candidateRoutes, httpRequest)
+	selectedRoute, selectedCandidate, err := c.detectRouteForWebServices(candidateRoutes, httpRequest)
 	if selectedRoute == nil {
-		return detectedService, nil, err
+		return selectedCandidate.webService, nil, err
 	}
-	return detectedService, selectedRoute, nil
+	return selectedCandidate.webService, selectedRoute, nil
 }
 
 // selectRoutes return a collection of Route from a WebService that matches the path tokens from the request.
@@ -73,7 +73,38 @@ func (c CurlyRouter) selectRoutes(ws *WebService, requestTokens []string) sortab
 	for _, eachRoute := range ws.routes {
 		matches, paramCount, staticCount := c.matchesRouteByPathTokens(eachRoute.pathParts, requestTokens, eachRoute.hasCustomVerb)
 		if matches {
-			candidates.add(curlyRoute{eachRoute, paramCount, staticCount}) // TODO make sure Routes() return pointers?
+			candidates.add(curlyRoute{
+				route:       eachRoute,
+				paramCount:  paramCount,
+				staticCount: staticCount,
+			}) // TODO make sure Routes() return pointers?
+		}
+	}
+	sort.Sort(candidates)
+	return candidates
+}
+
+// selectWebServices returns all WebServices whose root path matches the request path.
+func (c CurlyRouter) selectWebServices(requestTokens []string, webServices []*WebService) []*WebService {
+	candidates := make([]*WebService, 0, len(webServices))
+	for _, eachWS := range webServices {
+		matches, _ := c.computeWebserviceScore(requestTokens, eachWS.pathExpr.tokens)
+		if matches {
+			candidates = append(candidates, eachWS)
+		}
+	}
+	return candidates
+}
+
+// selectRoutesForWebServices returns matching Routes from all candidate WebServices.
+// Candidates are ordered by route specificity and then by the length of their root path.
+func (c CurlyRouter) selectRoutesForWebServices(webServices []*WebService, requestTokens []string) sortableCurlyRoutes {
+	candidates := make(sortableCurlyRoutes, 0, 8)
+	for _, eachWS := range webServices {
+		for _, eachRoute := range c.selectRoutes(eachWS, requestTokens) {
+			eachRoute.webService = eachWS
+			eachRoute.rootPathLength = len(eachWS.rootPath)
+			candidates.add(eachRoute)
 		}
 	}
 	sort.Sort(candidates)
@@ -168,6 +199,22 @@ var jsr311Router = RouterJSR311{}
 func (c CurlyRouter) detectRoute(candidateRoutes sortableCurlyRoutes, httpRequest *http.Request) (*Route, error) {
 	// tracing is done inside detectRoute
 	return jsr311Router.detectRoute(candidateRoutes.routes(), httpRequest)
+}
+
+// detectRouteForWebServices selects a Route and returns the candidate that owns it.
+func (c CurlyRouter) detectRouteForWebServices(candidateRoutes sortableCurlyRoutes, httpRequest *http.Request) (*Route, *curlyRoute, error) {
+	routes := candidateRoutes.routes()
+	selectedRoute, err := jsr311Router.detectRoute(routes, httpRequest)
+	if selectedRoute == nil {
+		// Keep a service for error handling (for example, when collecting Allow for a 405).
+		return nil, &candidateRoutes[0], err
+	}
+	for i := range routes {
+		if selectedRoute == &routes[i] {
+			return &candidateRoutes[i].route, &candidateRoutes[i], nil
+		}
+	}
+	return nil, nil, NewError(http.StatusNotFound, "404: Page Not Found")
 }
 
 // detectWebService returns the best matching webService given the list of path tokens.

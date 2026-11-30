@@ -6,12 +6,14 @@ package restful
 
 // curlyRoute exits for sorting Routes by the CurlyRouter based on number of parameters and number of static path elements.
 type curlyRoute struct {
-	route       Route
-	paramCount  int
-	staticCount int
+	route          Route
+	paramCount     int
+	staticCount    int
+	webService     *WebService
+	rootPathLength int
 }
 
-// sortableCurlyRoutes orders by most parameters and path elements first.
+// sortableCurlyRoutes orders by most path elements and parameters first, then by root path length.
 type sortableCurlyRoutes []curlyRoute
 
 func (s *sortableCurlyRoutes) add(route curlyRoute) {
@@ -48,6 +50,13 @@ func (s sortableCurlyRoutes) Less(i, j int) bool {
 		return true
 	}
 	if a.paramCount > b.paramCount {
+		return false
+	}
+	// tertiary key: prefer the more specific root prefix
+	if a.rootPathLength < b.rootPathLength {
+		return true
+	}
+	if a.rootPathLength > b.rootPathLength {
 		return false
 	}
 	return a.route.Path < b.route.Path
