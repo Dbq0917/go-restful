@@ -5,9 +5,11 @@ package restful
 // that can be found in the LICENSE file.
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -167,6 +169,15 @@ func (c *Container) Remove(ws *WebService) error {
 // Default implementation logs the stacktrace and writes the stacktrace on the response.
 // This may be a security issue as it exposes sourcecode information.
 func logStackOnRecover(panicReason interface{}, httpWriter http.ResponseWriter) {
+	buffer := buildPanicStackBuffer(panicReason)
+	log.Print(buffer.String())
+	httpWriter.WriteHeader(http.StatusInternalServerError)
+	httpWriter.Write(buffer.Bytes())
+}
+
+// buildPanicStackBuffer collects the panic reason and the call stack starting
+// from the recovery boundary.
+func buildPanicStackBuffer(panicReason interface{}) *bytes.Buffer {
 	var buffer bytes.Buffer
 	buffer.WriteString(fmt.Sprintf("recover from panic situation: - %v\r\n", panicReason))
 	for i := 2; ; i += 1 {
@@ -176,9 +187,124 @@ func logStackOnRecover(panicReason interface{}, httpWriter http.ResponseWriter) 
 		}
 		buffer.WriteString(fmt.Sprintf("    %s:%d\r\n", file, line))
 	}
-	log.Print(buffer.String())
-	httpWriter.WriteHeader(http.StatusInternalServerError)
-	httpWriter.Write(buffer.Bytes())
+	return &buffer
+}
+
+// logRecoveredPanic logs a panic that occurred after the response had already
+// started. The stack is kept in the server log only; it must not be appended
+// to the committed response body.
+func logRecoveredPanic(panicReason interface{}) {
+	log.Print(buildPanicStackBuffer(panicReason).String())
+}
+
+// responseWriteState remembers whether a response has already been written at
+// the panic recovery boundary and how many body bytes have passed through.
+type responseWriteState struct {
+	bytesWritten  int64
+	headerWritten bool
+}
+
+// committed reports whether the response can no longer be replaced by an error
+// response: a status header has been written or body bytes have been sent.
+func (s *responseWriteState) committed() bool {
+	return s.headerWritten || s.bytesWritten > 0
+}
+
+// trackingResponseWriter wraps the response chain head used by a Route's
+// Response and records writes in the shared responseWriteState. It forwards
+// the optional http interfaces so streaming flushes and hijacked connections
+// keep working.
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	state *responseWriteState
+}
+
+func (w *trackingResponseWriter) WriteHeader(statusCode int) {
+	w.state.headerWritten = true
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *trackingResponseWriter) Write(data []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(data)
+	w.state.bytesWritten += int64(n)
+	return n, err
+}
+
+// Flush forwards to the underlying ResponseWriter when it supports flushing.
+func (w *trackingResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Hijack forwards to the underlying ResponseWriter when it supports hijacking.
+func (w *trackingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("trackingResponseWriter: underlying ResponseWriter does not implement http.Hijacker")
+	}
+	return hijacker.Hijack()
+}
+
+// CloseNotify forwards to the underlying ResponseWriter when it supports close notification.
+func (w *trackingResponseWriter) CloseNotify() <-chan bool {
+	notifier, ok := w.ResponseWriter.(http.CloseNotifier)
+	if !ok {
+		return nil
+	}
+	return notifier.CloseNotify()
+}
+
+// handleRecoveredPanic is the recovery boundary for panics raised while
+// processing a Route.
+//
+// If nothing has been written to the response yet, the configured recover
+// handler is invoked unchanged, so the default handler still sends HTTP 500
+// with the error body and custom RecoverHandlers keep working.
+//
+// If the response has already started, the status code is committed and the
+// body is a partial (possibly compressed) payload. Writing a 500 now would be
+// ignored by net/http and appending an error/stack trace would corrupt the
+// response (and, with compression, be sealed into a seemingly complete stream).
+// The only safe action is to abort the response by tearing down the connection.
+func (c *Container) handleRecoveredPanic(panicReason interface{}, writer http.ResponseWriter, state *responseWriteState) {
+	if !state.committed() {
+		c.recoverHandleFunc(panicReason, writer)
+		return
+	}
+	logRecoveredPanic(panicReason)
+	abortCommittedResponse(writer)
+}
+
+// abortCommittedResponse prevents an interrupted, already-started response
+// from being delivered as a complete response. Any compressor in the chain
+// is marked aborted so its deferred Close does not write the encoding trailer,
+// and the underlying connection is hijacked and closed so the client observes
+// a truncated response instead of a success status with an unparseable tail.
+func abortCommittedResponse(writer http.ResponseWriter) {
+	if compressor := findCompressingResponseWriter(writer); compressor != nil {
+		compressor.Abort()
+	}
+	if hijacker, ok := writer.(http.Hijacker); ok {
+		if conn, _, err := hijacker.Hijack(); err == nil && conn != nil {
+			_ = conn.Close()
+		}
+	}
+}
+
+// findCompressingResponseWriter unwraps tracking writers to locate the
+// CompressingResponseWriter in the chain, if any.
+func findCompressingResponseWriter(writer http.ResponseWriter) *CompressingResponseWriter {
+	for {
+		if compressor, ok := writer.(*CompressingResponseWriter); ok {
+			return compressor
+		}
+		if tracker, ok := writer.(*trackingResponseWriter); ok {
+			writer = tracker.ResponseWriter
+			continue
+		}
+		return nil
+	}
 }
 
 // writeServiceError is the default ServiceErrorHandleFunction and is called
@@ -208,6 +334,8 @@ func (c *Container) Dispatch(httpWriter http.ResponseWriter, httpRequest *http.R
 func (c *Container) dispatch(httpWriter http.ResponseWriter, httpRequest *http.Request) {
 	// so we can assign a compressing one later
 	writer := httpWriter
+	// tracks what has already been sent on the response for the recovery boundary
+	writeState := &responseWriteState{}
 
 	// CompressingResponseWriter should be closed after all operations are done
 	defer func() {
@@ -220,7 +348,7 @@ func (c *Container) dispatch(httpWriter http.ResponseWriter, httpRequest *http.R
 	if !c.doNotRecover { // catch all for 500 response
 		defer func() {
 			if r := recover(); r != nil {
-				c.recoverHandleFunc(r, writer)
+				c.handleRecoveredPanic(r, writer, writeState)
 				return
 			}
 		}()
@@ -248,7 +376,8 @@ func (c *Container) dispatch(httpWriter http.ResponseWriter, httpRequest *http.R
 			}
 			// TODO
 		}}
-		chain.ProcessFilter(NewRequest(httpRequest), NewResponse(writer))
+		errorWriter := &trackingResponseWriter{ResponseWriter: writer, state: writeState}
+		chain.ProcessFilter(NewRequest(httpRequest), NewResponse(errorWriter))
 		return
 	}
 
@@ -279,7 +408,11 @@ func (c *Container) dispatch(httpWriter http.ResponseWriter, httpRequest *http.R
 		pathProcessor = defaultPathProcessor{}
 	}
 	pathParams := pathProcessor.ExtractParameters(route, webService, httpRequest.URL.Path)
-	wrappedRequest, wrappedResponse := route.wrapRequestResponse(writer, httpRequest, pathParams)
+	// Track writes at the Response boundary so the recovery handler can tell
+	// whether the response body has already started (including writes made
+	// directly through resp.ResponseWriter).
+	trackedWriter := &trackingResponseWriter{ResponseWriter: writer, state: writeState}
+	wrappedRequest, wrappedResponse := route.wrapRequestResponse(trackedWriter, httpRequest, pathParams)
 	// pass through filters (if any)
 	if size := len(c.containerFilters) + len(webService.filters) + len(route.Filters); size > 0 {
 		// compose filter chain

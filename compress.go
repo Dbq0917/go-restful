@@ -23,6 +23,7 @@ type CompressingResponseWriter struct {
 	writer     http.ResponseWriter
 	compressor io.WriteCloser
 	encoding   string
+	aborted    bool
 }
 
 // Header is part of http.ResponseWriter interface
@@ -59,10 +60,34 @@ func (c *CompressingResponseWriter) Flush() {
 	flusher.Flush()
 }
 
+// Abort marks the compressed response as interrupted after bytes were already
+// written. A subsequent Close must not finalize the compressor: closing it
+// would write the terminating block and the gzip/zlib checksum and size
+// trailer, turning the truncated payload into a complete, decodable response
+// (and hiding the panic tail that follows a partial write).
+func (c *CompressingResponseWriter) Abort() {
+	c.aborted = true
+}
+
 // Close the underlying compressor
 func (c *CompressingResponseWriter) Close() error {
 	if c.isCompressorClosed() {
 		return errors.New("Compressing error: tried to close already closed compressor")
+	}
+
+	if c.aborted {
+		// The response was already started and then interrupted by a panic.
+		// Skip Close on the compressor so no trailer is written; return the
+		// writer to the provider because its next use calls Reset which
+		// discards the interrupted stream state.
+		if ENCODING_GZIP == c.encoding {
+			currentCompressorProvider.ReleaseGzipWriter(c.compressor.(*gzip.Writer))
+		}
+		if ENCODING_DEFLATE == c.encoding {
+			currentCompressorProvider.ReleaseZlibWriter(c.compressor.(*zlib.Writer))
+		}
+		c.compressor = nil
+		return nil
 	}
 
 	c.compressor.Close()
