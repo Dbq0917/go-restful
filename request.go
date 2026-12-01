@@ -5,7 +5,9 @@ package restful
 // that can be found in the LICENSE file.
 
 import (
+	"bytes"
 	"compress/zlib"
+	"io"
 	"net/http"
 )
 
@@ -13,10 +15,11 @@ var defaultRequestContentType string
 
 // Request is a wrapper for a http Request that provides convenience methods
 type Request struct {
-	Request        *http.Request
-	pathParameters map[string]string
-	attributes     map[string]interface{} // for storing request-scoped values
-	selectedRoute  *Route                 // is nil when no route was matched
+	Request          *http.Request
+	pathParameters   map[string]string
+	attributes       map[string]interface{} // for storing request-scoped values
+	selectedRoute    *Route                 // is nil when no route was matched
+	decompressedBody []byte                 // cached fully decompressed request entity
 }
 
 func NewRequest(httpRequest *http.Request) *Request {
@@ -76,18 +79,16 @@ func (r *Request) ReadEntity(entityPointer interface{}) (err error) {
 	contentType := r.Request.Header.Get(HEADER_ContentType)
 	contentEncoding := r.Request.Header.Get(HEADER_ContentEncoding)
 
-	// check if the request body needs decompression
-	if ENCODING_GZIP == contentEncoding {
-		gzipReader := currentCompressorProvider.AcquireGzipReader()
-		defer currentCompressorProvider.ReleaseGzipReader(gzipReader)
-		gzipReader.Reset(r.Request.Body)
-		r.Request.Body = gzipReader
-	} else if ENCODING_DEFLATE == contentEncoding {
-		zlibReader, err := zlib.NewReader(r.Request.Body)
-		if err != nil {
+	// Decompress a compressed request body exactly once. The decompressed
+	// bytes are cached and Request.Body is replaced with a re-readable
+	// reader so that repeated ReadEntity calls (for example a filter that
+	// reads the entity followed by the route handler) observe the same
+	// content. The pooled decompressor is closed before it is returned to
+	// the provider and is never aliased by Request.Body.
+	if len(contentEncoding) > 0 {
+		if err = r.prepareDecompressedBody(contentEncoding); err != nil {
 			return err
 		}
-		r.Request.Body = zlibReader
 	}
 
 	// lookup the EntityReader, use defaultRequestContentType if needed and provided
@@ -101,6 +102,54 @@ func (r *Request) ReadEntity(entityPointer interface{}) (err error) {
 		}
 	}
 	return entityReader.Read(r, entityPointer)
+}
+
+// prepareDecompressedBody fully decompresses the request body for the given
+// content encoding and installs a re-readable reader over the result. The
+// decompressed payload is cached on the Request so later reads do not
+// decompress again from an already consumed stream. Requests without a
+// recognized compression encoding keep their original body (zero-copy).
+func (r *Request) prepareDecompressedBody(contentEncoding string) error {
+	if r.decompressedBody != nil {
+		r.Request.Body = io.NopCloser(bytes.NewReader(r.decompressedBody))
+		return nil
+	}
+
+	var decompressed []byte
+	switch contentEncoding {
+	case ENCODING_GZIP:
+		gzipReader := currentCompressorProvider.AcquireGzipReader()
+		defer currentCompressorProvider.ReleaseGzipReader(gzipReader)
+		if err := gzipReader.Reset(r.Request.Body); err != nil {
+			return err
+		}
+		// Close the reader before releasing it back to the pool; this defer
+		// runs before the release defer registered above.
+		defer gzipReader.Close()
+		var err error
+		decompressed, err = io.ReadAll(gzipReader)
+		if err != nil {
+			return err
+		}
+	case ENCODING_DEFLATE:
+		zlibReader, err := zlib.NewReader(r.Request.Body)
+		if err != nil {
+			return err
+		}
+		defer zlibReader.Close()
+		decompressed, err = io.ReadAll(zlibReader)
+		if err != nil {
+			return err
+		}
+	default:
+		// Unknown encoding: leave the original body untouched so the entity
+		// reader reports that the content cannot be unmarshalled.
+		return nil
+	}
+
+	r.decompressedBody = decompressed
+	r.Request.Body = io.NopCloser(bytes.NewReader(decompressed))
+	return nil
 }
 
 // SetAttribute adds or replaces the attribute with the given value.
