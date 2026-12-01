@@ -131,17 +131,16 @@ func (r RouterJSR311) detectRoute(routes []Route, httpRequest *http.Request) (*R
 
 	// accept
 	previous = candidates
-	candidates = candidates[:0]
 	accept := httpRequest.Header.Get(HEADER_Accept)
 	if len(accept) == 0 {
 		accept = "*/*"
 	}
-	for _, each := range previous {
-		if each.matchesAccept(accept) {
-			candidates = append(candidates, each)
-		}
+	routeCandidates := make([]Route, len(previous))
+	for index, each := range previous {
+		routeCandidates[index] = *each
 	}
-	if len(candidates) == 0 {
+	selectedRoute := r.bestMatchByMedia(routeCandidates, contentType, accept)
+	if selectedRoute == nil {
 		if trace {
 			traceLogger.Printf("no Route found (from %d) that matches HTTP Accept: %s\n", len(previous), accept)
 		}
@@ -153,15 +152,25 @@ func (r RouterJSR311) detectRoute(routes []Route, httpRequest *http.Request) (*R
 			http.StatusNotAcceptable,
 			fmt.Sprintf("406: Not Acceptable\n\nAvailable representations: %s", strings.Join(available, ", ")))
 	}
-	// return r.bestMatchByMedia(outputMediaOk, contentType, accept), nil
-	return candidates[0], nil
+	return selectedRoute, nil
 }
 
 // http://jsr311.java.net/nonav/releases/1.1/spec/spec3.html#x3-360003.7.2
 // n/m > n/* > */*
 func (r RouterJSR311) bestMatchByMedia(routes []Route, contentType string, accept string) *Route {
-	// TODO
-	return &routes[0]
+	var best *Route
+	bestQuality := -1.0
+	for index := range routes {
+		match, ok := routes[index].bestAcceptMatch(accept)
+		if !ok {
+			continue
+		}
+		if match.quality > bestQuality {
+			bestQuality = match.quality
+			best = &routes[index]
+		}
+	}
+	return best
 }
 
 // http://jsr311.java.net/nonav/releases/1.1/spec/spec3.html#x3-360003.7.2  (step 2)

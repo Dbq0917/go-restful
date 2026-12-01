@@ -82,32 +82,26 @@ func stringTrimSpaceCutset(r rune) bool {
 	return r == ' '
 }
 
-// Return whether the mimeType matches to what this Route can produce.
-func (r Route) matchesAccept(mimeTypesWithQuality string) bool {
-	remaining := mimeTypesWithQuality
-	for {
-		var mimeType string
-		if end := strings.Index(remaining, ","); end == -1 {
-			mimeType, remaining = remaining, ""
-		} else {
-			mimeType, remaining = remaining[:end], remaining[end+1:]
-		}
-		if quality := strings.Index(mimeType, ";"); quality != -1 {
-			mimeType = mimeType[:quality]
-		}
-		mimeType = strings.TrimFunc(mimeType, stringTrimSpaceCutset)
-		if mimeType == "*/*" {
-			return true
-		}
-		for _, producibleType := range r.Produces {
-			if producibleType == "*/*" || producibleType == mimeType {
-				return true
+// bestAcceptMatch returns the produced media type with the highest accepted
+// quality. A quality of zero is not acceptable.
+func (r Route) bestAcceptMatch(accept string) (mimeMatch, bool) {
+	if len(r.Produces) == 0 {
+		// Preserve the historical behavior: a route without Produces only
+		// matches a wildcard Accept.
+		for _, each := range sortedMimes(accept) {
+			if each.quality > 0 && mediaTypeOf(each.media) == "*/*" {
+				return mimeMatch{produce: "*/*", media: "*/*", quality: each.quality}, true
 			}
 		}
-		if len(remaining) == 0 {
-			return false
-		}
+		return mimeMatch{}, false
 	}
+	return bestMimeMatch(r.Produces, accept)
+}
+
+// Return whether the mimeType matches to what this Route can produce.
+func (r Route) matchesAccept(mimeTypesWithQuality string) bool {
+	_, ok := r.bestAcceptMatch(mimeTypesWithQuality)
+	return ok
 }
 
 // Return whether this Route can consume content with a type specified by mimeTypes (can be empty).

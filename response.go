@@ -14,7 +14,7 @@ import (
 // DefaultResponseMimeType is DEPRECATED, use DefaultResponseContentType(mime)
 var DefaultResponseMimeType string
 
-//PrettyPrintResponses controls the indentation feature of XML and JSON serialization
+// PrettyPrintResponses controls the indentation feature of XML and JSON serialization
 var PrettyPrintResponses = true
 
 // Response is a wrapper on the actual http ResponseWriter
@@ -40,7 +40,8 @@ func NewResponse(httpWriter http.ResponseWriter) *Response {
 // If Accept header matching fails, fall back to this type.
 // Valid values are restful.MIME_JSON and restful.MIME_XML
 // Example:
-// 	restful.DefaultResponseContentType(restful.MIME_JSON)
+//
+//	restful.DefaultResponseContentType(restful.MIME_JSON)
 func DefaultResponseContentType(mime string) {
 	DefaultResponseMimeType = mime
 }
@@ -82,23 +83,33 @@ func (r *Response) SetRequestAccepts(mime string) {
 // can write according to what the request wants (Accept) and what the Route can produce or what the restful defaults say.
 // If called before WriteEntity and WriteHeader then a false return value can be used to write a 406: Not Acceptable.
 func (r *Response) EntityWriter() (EntityReaderWriter, bool) {
-	sorted := sortedMimes(r.requestAccept)
-	for _, eachAccept := range sorted {
-		for _, eachProduce := range r.routeProduces {
-			if eachProduce == eachAccept.media {
-				if w, ok := entityAccessRegistry.accessorAt(eachAccept.media); ok {
-					return w, true
-				}
+	if len(r.requestAccept) > 0 {
+		if match, ok := bestMimeMatch(r.routeProduces, r.requestAccept); ok {
+			if writer, found := entityAccessRegistry.accessorAt(match.media); found {
+				return writer, true
 			}
 		}
-		if eachAccept.media == "*/*" {
-			for _, each := range r.routeProduces {
-				if w, ok := entityAccessRegistry.accessorAt(each); ok {
-					return w, true
+		if len(r.routeProduces) > 0 {
+			if hasRejectedMimeMatch(r.routeProduces, r.requestAccept) {
+				if trace {
+					traceLogger.Printf("no acceptable EntityReaderWriter found for %s", r.requestAccept)
 				}
+				return nil, false
 			}
+			// Preserve the fallback for an Accept header that does not identify
+			// a registered representation at all.
+			if _, registered := entityAccessRegistry.accessorAt(r.requestAccept); !registered {
+				return r.fallbackEntityWriter()
+			}
+			return nil, false
 		}
 	}
+	return r.fallbackEntityWriter()
+}
+
+// fallbackEntityWriter preserves the behavior for requests without an Accept
+// header and for legacy Accept headers that do not name a registered type.
+func (r *Response) fallbackEntityWriter() (EntityReaderWriter, bool) {
 	// if requestAccept is empty
 	writer, ok := entityAccessRegistry.accessorAt(r.requestAccept)
 	if !ok {
@@ -133,10 +144,10 @@ func (r *Response) WriteEntity(value interface{}) error {
 
 // WriteHeaderAndEntity marshals the value using the representation denoted by the Accept Header and the registered EntityWriters.
 // If no Accept header is specified (or */*) then respond with the Content-Type as specified by the first in the Route.Produces.
-// If an Accept header is specified then respond with the Content-Type as specified by the first in the Route.Produces that is matched with the Accept header.
+// If an Accept header is specified then respond with the Content-Type of the Route.Produces entry with the highest accepted quality.
 // If the value is nil then no response is send except for the Http status. You may want to call WriteHeader(http.StatusNotFound) instead.
 // If there is no writer available that can represent the value in the requested MIME type then Http Status NotAcceptable is written.
-// Current implementation ignores any q-parameters in the Accept Header.
+// A quality factor of zero means that the corresponding MIME type is not acceptable.
 // Returns an error if the value could not be written on the response.
 func (r *Response) WriteHeaderAndEntity(status int, value interface{}) error {
 	writer, ok := r.EntityWriter()

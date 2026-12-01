@@ -50,6 +50,14 @@ func TestMatchesAcceptAny(t *testing.T) {
 	}
 }
 
+// accept with zero quality should not match produces
+func TestMatchesAcceptZeroQuality(t *testing.T) {
+	r := Route{Produces: []string{"application/xml"}}
+	if r.matchesAccept("application/json;q=0.9, application/xml;q=0") {
+		t.Errorf("accept should not match xml with zero quality")
+	}
+}
+
 // content type should match consumes
 func TestMatchesContentTypeXml(t *testing.T) {
 	r := Route{Consumes: []string{"application/xml"}}

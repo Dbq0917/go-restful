@@ -10,9 +10,7 @@ import (
 	"testing"
 )
 
-//
 // Step 1 tests
-//
 var paths = []struct {
 	// url with path (1) is handled by service with root (2) and last capturing group has value final (3)
 	path, root, final string
@@ -304,6 +302,23 @@ func TestSelectRouteInvalidMethod(t *testing.T) {
 	_, _, err := router.SelectRoute([]*WebService{ws1}, req)
 	if err == nil {
 		t.Fatal("Expected an error as the wrong method is used but was nil")
+	}
+}
+
+func TestSelectRouteByProducesQuality(t *testing.T) {
+	ws1 := new(WebService).Path("/")
+	ws1.Route(ws1.GET("/resource").Produces(MIME_JSON).To(dummy))
+	ws1.Route(ws1.GET("/resource").Produces(MIME_XML).To(dummy))
+
+	req, _ := http.NewRequest(http.MethodGet, "/resource", nil)
+	req.Header.Set(HEADER_Accept, "application/json;q=0.1, application/xml;q=0.9")
+
+	_, route, err := RouterJSR311{}.SelectRoute([]*WebService{ws1}, req)
+	if err != nil {
+		t.Fatalf("expected a route, got error: %v", err)
+	}
+	if route == nil || len(route.Produces) == 0 || route.Produces[0] != MIME_XML {
+		t.Fatalf("expected the XML route with the highest quality, got %v", route)
 	}
 }
 
